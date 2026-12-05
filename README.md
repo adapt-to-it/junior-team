@@ -41,6 +41,7 @@ The architect declares the plan with `action: "plan"` on the `team` tool:
   - `model`: `haiku` (default); `sonnet` only after two consecutive failed verifications;
   - `test`: argv of the unit's test, covering only that unit's code;
   - `light` (optional): the test uses no shared resources and runs in parallel without the queue;
+  - `timeout` (optional): seconds the test may run before it is stopped, 300 by default, from 10 to 600; a stopped run does not use up one of the junior's test runs;
   - `isolated` (optional): the junior works in its own git worktree.
 - `checks`: acceptance tests, lint and build, as argv; run only by `verify`.
 - `after` (optional): the ids of the units whose code this unit uses beyond the skeleton.

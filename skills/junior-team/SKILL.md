@@ -107,6 +107,8 @@ In the `paths` of a unit, also list the files where its code must be registered:
 
 The `test` of a unit is light when it uses no shared resources: database, containers, ports. Examples: `php -l` on files, PHPStan on the unit's files, vitest on one file, pytest on one module, `cargo check -p` on one crate. Declare it with `light: true`: the plugin runs it at once, in parallel with the other tests, without a queue. A test that uses Docker or the test database stays without `light`, or goes in `checks`.
 
+A test without `light` waits in a queue, and a test that never ends holds the queue until it is stopped: after 300 seconds by default. For a suite that needs longer, declare `timeout` on the unit, in seconds, up to 600. A run stopped at the limit does not use up one of the junior's test runs; after two of them the junior reports, and you fix the command or raise `timeout`.
+
 With `isolated: true` the junior works in its own git worktree, created from the current state, with `vendor`, `node_modules`, the venvs and the `.env` files linked. Use it when a light test compiles the whole project (tsc, cargo check) and the half-written code of the other juniors would make it fail. The junior uses project paths; the plugin maps them into the worktree. On every successful test run and at handback, the unit's files return to the main folder, and at handback the worktree disappears. Fixes after handback happen in the main folder.
 
 The typical flow: every unit with a `light` test (and `isolated` if needed), the full suite in `checks`, and `verify` at the end of the wave in the main folder, where Docker and the database live.

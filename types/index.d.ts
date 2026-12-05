@@ -13,6 +13,8 @@ export type Unit = {
   test?: string[]
   // The unit's test uses no shared resources: it runs at once, in parallel with the others.
   light?: boolean
+  // Seconds the unit's test may run before it is stopped: TEST_TIMEOUT_S when absent.
+  timeout?: number
   // The junior works in its own worktree, created from the current state: it does not see the half-written code of the others.
   isolated?: boolean
 }
@@ -52,6 +54,8 @@ export type AgentRow = {
   // Failing tests in the last test run, and whether they dropped compared to the run before: a junior that improves gets one more test run.
   failing?: number
   gaining?: boolean
+  // Test runs stopped at the time limit: they do not count as test runs, and have a cap of their own.
+  timeouts?: number
   reads: number
   // Characters of the whole reads admitted in the junior's current model step: turn.step sets it back to zero.
   stepChars?: number

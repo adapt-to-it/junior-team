@@ -8,6 +8,10 @@ const TAIL_MAX = 1500
 // Below this estimate the contract costs the lead as much as the code: the unit is not delegated.
 const LINES_MIN = 80
 const LINES_MAX = 3000
+// Seconds a unit's test may run. The engine stops a command at ten minutes at most.
+export const TEST_TIMEOUT_S = 300
+const TEST_TIMEOUT_MIN_S = 10
+const TEST_TIMEOUT_MAX_S = 600
 const CHARS_PER_LINE = 40
 // The expected code is worth at least four times the contract.
 const LEVERAGE_MIN = 4
@@ -129,7 +133,7 @@ export const parsePlan = (
   const units: Unit[] = []
   for (const one of input.units as unknown[]) {
     if (typeof one !== 'object' || one === null) return 'each unit is an object with id and paths.'
-    const { id, paths, model, test, lines, reason, after, light, isolated } = one as Record<string, unknown>
+    const { id, paths, model, test, lines, reason, after, light, isolated, timeout } = one as Record<string, unknown>
     if (typeof id !== 'string' || !ID.test(id)) return `invalid id: ${String(id)}. Use letters, digits, _ and -.`
     if (units.some(unit => unit.id === id)) return `repeated id: ${id}.`
     const listed = parseArgv(paths)
@@ -157,6 +161,12 @@ export const parsePlan = (
       return `light and isolated of unit ${id} are booleans.`
     }
     if (light === true && argv === undefined) return `unit ${id} declares light without a test.`
+    if (timeout !== undefined) {
+      if (typeof timeout !== 'number' || !Number.isInteger(timeout) || timeout < TEST_TIMEOUT_MIN_S || timeout > TEST_TIMEOUT_MAX_S) {
+        return `timeout of unit ${id} is the seconds its test may run: an integer from ${TEST_TIMEOUT_MIN_S} to ${TEST_TIMEOUT_MAX_S}.`
+      }
+      if (argv === undefined) return `unit ${id} declares timeout without a test.`
+    }
 
     const own = listed.map(path => normalize(path, root))
     if (own.some(path => isInside(normalize(root, root), [path]))) {
@@ -177,6 +187,7 @@ export const parsePlan = (
       ...(Array.isArray(after) && after.length > 0 ? { after: after.map(String) } : {}),
       ...(light === true ? { light } : {}),
       ...(isolated === true ? { isolated } : {}),
+      ...(typeof timeout === 'number' && timeout !== TEST_TIMEOUT_S ? { timeout } : {}),
     })
   }
 

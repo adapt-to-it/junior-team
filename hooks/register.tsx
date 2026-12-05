@@ -23,6 +23,7 @@ import {
   sharedTests,
   shorten,
   tail,
+  TEST_TIMEOUT_S,
   unitOf,
   waves,
 } from './plan'
@@ -36,7 +37,6 @@ const TRIAL = 'mcp__junior-team__test'
 const JUNIOR = 'junior-team:junior'
 const REVIEWER = 'junior-team:reviewer'
 const MAIN = 'lead'
-const TEST_TIMEOUT_MS = 300_000
 // A failure caused by code in the middle of another junior's work: the test run waits for it to finish, then retries on its own.
 const WAIT_MAX_MS = 900_000
 const WAIT_STEP_MS = 5_000
@@ -56,9 +56,10 @@ const REVIEWER_EFFORT = 'medium'
 // The junior compacts at this window instead of running its reads into the upper tier.
 const JUNIOR_COMPACT_WINDOW = 100_000
 // Compaction acts only between model steps, so the reads of one step land on top of whatever context the junior has.
-// With that window the effective compaction point measured live is 80K tokens: the reads of a step may add
+// With that window the compaction point was measured live at 80K tokens: the reads of a step may add
 // at most 100K - 80K = 20K tokens. A Read result measured on real runs is about 2.2 characters per token:
 // 20K x 2.2 = 44K characters, rounded down for the line numbers Read adds.
+// Measured again on December 5 over 205 compactions: the median prompt before one is 64K tokens, so the margin is wider than assumed.
 const STEP_READ_CHARS = 40_000
 // A prompt this much smaller than the junior's last one was compacted, whoever did it:
 // another plugin's session.compact hook can answer before this one is reached.
@@ -67,6 +68,11 @@ const PROMPT_CUT = 0.75
 const TRIALS_MAX = 3
 // Beyond TRIALS_MAX a test run starts only if the last one reduced the failing tests, up to this cap.
 const TRIALS_HARD = 5
+// A run stopped at the time limit is not a test run of the junior: the command or the limit is the lead's.
+// It has a cap of its own, because each one holds the queue for the whole limit
+// (measured on December 5: 20 runs in a row stopped at 300 seconds, a test call waiting 78 minutes behind them).
+const TIMEOUTS_MAX = 2
+const TIMEOUT_MARK = 'FAILED (timeout '
 // The calls without writes after which the junior is asked to write.
 const IDLE_CALLS = [15, 25]
 // The measured median is 13 calls; beyond 40 the junior spins idle and rereads the context on every call.
@@ -216,7 +222,7 @@ const reopen = async ($: Engine, agentId: string, isJunior: boolean): Promise<st
   const root = await projectRoot($)
   const dir = await worktreeDir($, root, unit.id)
   if (dir === undefined) return `junior-team: ${unit.id} is isolated, but ${root} is not a git repository.`
-  const failed = await openWorktree($, root, dir)
+  const failed = await openQueued($, root, dir)
   if (failed !== undefined) return `junior-team: the worktree of ${unit.id} was not reopened: ${failed}`
   await update($, isolates, all => ({ ...all, [unit.id]: dir }))
 
@@ -366,6 +372,7 @@ const paused = new Set<string>()
 // A light test uses no shared resources and skips the queue. An isolated unit tests in its own worktree.
 const run = async ($: Engine, label: string, argv: readonly string[], unit?: Unit): Promise<string> => {
   const queued = unit?.light !== true
+  const seconds = unit?.timeout ?? TEST_TIMEOUT_S
   if (queued) {
     while (testing) await pause($, QUEUE_STEP_MS)
     testing = true
@@ -376,17 +383,34 @@ const run = async ($: Engine, label: string, argv: readonly string[], unit?: Uni
     const own = unit === undefined ? undefined : (await read($, isolates))[unit.id]
     const cwd = own ?? (await projectRoot($))
     ran = await $.process
-      .run(argv, { timeoutMs: TEST_TIMEOUT_MS, cwd })
+      .run(argv, { timeoutMs: seconds * 1000, cwd })
       .catch((error: unknown) => ({ exitCode: -1, stdout: '', stderr: String(error) }))
   } finally {
     if (queued) testing = false
   }
   if (ran.exitCode === 0) return `ok · ${label} · ${argv.join(' ')}`
+  // The engine rejects a command still running at the limit with these words.
+  if (ran.exitCode === -1 && /still running after \d+ms/.test(ran.stderr)) {
+    return `${TIMEOUT_MARK}${seconds}s) · ${label} · ${argv.join(' ')}\nThe command was stopped: it was still running after ${seconds} seconds.`
+  }
 
   return `FAILED (exit ${ran.exitCode}) · ${label} · ${argv.join(' ')}\n${tail(shorten(`${ran.stdout}\n${ran.stderr}`.trim()))}`
 }
 
 type Ran = { exitCode: number; stdout: string; stderr: string }
+
+// Worktrees open one at a time: `git stash create` and `git worktree add` lock the repository's index,
+// and isolated units launched together failed with "could not write index" (measured on December 4: 4 launches refused).
+let opening = false
+const openQueued = async ($: Engine, root: string, dir: string): Promise<string | undefined> => {
+  while (opening) await pause($, QUEUE_STEP_MS)
+  opening = true
+  try {
+    return await openWorktree($, root, dir)
+  } finally {
+    opening = false
+  }
+}
 
 // A checksum of the unit's files: content, not modification time, so a save without changes does not count.
 const FINGERPRINT = 'find "$@" -type f -print0 2>/dev/null | LC_ALL=C sort -z | xargs -0 cksum 2>/dev/null | cksum'
@@ -651,6 +675,11 @@ export const register: Register = (on, options) => {
                   items: { type: 'string' },
                   description: 'Test command as argv, without shell: ["php", "tests/lexer.php"].',
                 },
+                timeout: {
+                  type: 'integer',
+                  description:
+                    `Seconds the test may run before it is stopped: ${TEST_TIMEOUT_S} by default, at most 600. Raise it for a slow suite: a stopped run holds the queue for the whole limit.`,
+                },
               },
               required: ['id', 'paths', 'lines'],
             },
@@ -688,7 +717,7 @@ export const register: Register = (on, options) => {
       isDeferred: false,
       description:
         "Runs the unit's test for the junior that calls it, with the command declared in the plan, and returns the outcome and the tail of the failed output. " +
-        'No arguments. At most 3 runs per junior, up to 5 if each one reduces the failing tests.',
+        'No arguments. At most 3 runs per junior, up to 5 if each one reduces the failing tests. A run stopped at the time limit does not count.',
       inputSchema: { type: 'object', properties: {} },
     })
     await $.tool.register({
@@ -720,6 +749,14 @@ export const register: Register = (on, options) => {
     if (row.tests >= TRIALS_HARD || (row.tests >= TRIALS_MAX && row.gaining !== true)) {
       return { result: `You have already run the test ${row.tests} times. Stop and report the last failure: the lead decides.` }
     }
+    const limit = unit.timeout ?? TEST_TIMEOUT_S
+    if ((row.timeouts ?? 0) >= TIMEOUTS_MAX) {
+      return {
+        result:
+          `The test was already stopped ${row.timeouts} times at the limit of ${limit} seconds. ` +
+          'Do not run it again: report it, the lead fixes the command or raises timeout in the plan.',
+      }
+    }
     const root = await projectRoot($)
     const all = await read($, units)
     const judge = (text: string) => {
@@ -729,6 +766,15 @@ export const register: Register = (on, options) => {
       return { cause, foreign: cause !== undefined && cause.owners.length > 0 && !cause.owners.includes(unit.id) }
     }
     let outcome = await run($, unit.id, unit.test, unit)
+    if (outcome.startsWith(TIMEOUT_MARK)) {
+      await track($, e.agentId, known => (known === undefined ? undefined : { ...known, timeouts: (known.timeouts ?? 0) + 1 }))
+
+      return {
+        result:
+          `${outcome}\nIt does not use up one of your test runs. If your code can hang (a loop, a wait that never ends), fix it and run the test once more. ` +
+          'Otherwise stop and report it: the lead fixes the command or raises timeout in the plan.',
+      }
+    }
     let { cause, foreign } = judge(outcome)
     let waited = ''
     if (foreign) {
@@ -944,6 +990,9 @@ export const register: Register = (on, options) => {
       if (why !== undefined) return { deny: why }
       // The message of a resume is the lead's correction: it outlives the junior's compactions with the contract.
       if ((await read($, agents))[e.resume.agentId]?.role === 'junior') await brief($, e.resume.agentId, e.prompt)
+      // A resumed run counts its messages from its own start: fewer than at the last step of the run before is not a compaction
+      // (measured on December 5: 60 resumes out of 85 brought the contract back and forgot the reads, with the context whole).
+      await track($, e.resume.agentId, row => (row === undefined ? undefined : { ...row, stepMessages: undefined })).catch(() => undefined)
 
       return next(e)
     }
@@ -1006,7 +1055,7 @@ export const register: Register = (on, options) => {
       if (dir === undefined) return { deny: `junior-team: ${unit.id} is isolated, but ${root} is not a git repository. Remove isolated from the plan.` }
       const old = (await read($, isolates))[unit.id]
       if (old !== undefined) await closeWorktree($, root, old, unit.paths)
-      const failed = await openWorktree($, root, dir)
+      const failed = await openQueued($, root, dir)
       if (failed !== undefined) return { deny: `junior-team: the worktree of ${unit.id} was not created: ${failed}` }
       await update($, isolates, all => ({ ...all, [unit.id]: dir }))
       cwd = dir
@@ -1140,7 +1189,7 @@ export const register: Register = (on, options) => {
       await track($, to, known =>
         known === undefined
           ? undefined
-          : { ...known, tests: 0, failing: undefined, gaining: false, done: false, from: known.toolCalls, writesFrom: known.writes ?? 0, nudged: 0 },
+          : { ...known, tests: 0, timeouts: 0, failing: undefined, gaining: false, done: false, from: known.toolCalls, writesFrom: known.writes ?? 0, nudged: 0 },
       )
     }
 

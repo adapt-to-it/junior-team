@@ -1231,3 +1231,106 @@ test('verify does not rerun a unit whose test passed and whose files are unchang
   expect(single).not.toContain('not rerun')
   expect(seen.nodeRuns).toBe(3)
 })
+
+test('a test stopped at the time limit does not use up a test run, and stops the junior at the second', async ($, on) => {
+  const limits: (number | undefined)[] = []
+  let hangs = true
+  on('session.root', () => ({ value: '/progetto' }))
+  on('agent.list', () => ({ value: [] }))
+  on('agent.spawn', ($, e) => ({ model: e.model ?? '', agentId: 'a1' }))
+  on('tool.call', { tool: 'SendMessage' }, () => ({ result: 'sent' }))
+  on('process.run', ($, e) => {
+    if (e.argv[0] !== 'php') return { value: { exitCode: 0, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    limits.push(e.init?.timeoutMs)
+    // The engine rejects a command still running at its limit: for the caller, a denied call reads the same.
+    if (hangs) return { deny: '$.process.run(php) aborted: still running after 420000ms' }
+
+    return { value: { exitCode: 1, stdout: 'Tests: 2 failed', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  const bad = await $.tool.call({ tool: TOOL, action: 'plan', units: [{ ...UNITS[0], timeout: 5 }, UNITS[1]] })
+  expect(bad.deny).toContain('an integer from 10 to 600')
+  const untested = await $.tool.call({ tool: TOOL, action: 'plan', units: [UNITS[0], { ...UNITS[1], timeout: 60 }] })
+  expect(untested.deny).toContain('timeout without a test')
+  await $.tool.call({ tool: TOOL, action: 'plan', units: [{ ...UNITS[0], timeout: 420 }, UNITS[1]] })
+  await $.agent.spawn(junior('UNIT: lexer'))
+  const trial = () => $.tool.call({ tool: TRIAL, agentId: 'a1' })
+
+  const first = await trial()
+  expect(limits).toEqual([420_000])
+  expect(first.result).toContain('FAILED (timeout 420s) · lexer')
+  expect(first.result).toContain('does not use up one of your test runs')
+  await trial()
+  // Two runs stopped at the limit: the third does not start, and the command is not run.
+  expect((await trial()).result).toContain('already stopped 2 times at the limit of 420 seconds')
+  expect(limits.length).toBe(2)
+
+  // The lead's correction gives the runs back, and the stopped runs took none of the three.
+  await $.tool.call({ tool: 'SendMessage', to: 'a1', message: 'The loop ends at the last token.' } as never)
+  hangs = false
+  for (let i = 0; i < 3; i += 1) expect((await trial()).result).toContain('FAILED (exit 1)')
+  expect((await trial()).result).toContain('already run the test 3 times')
+})
+
+test('isolated units launched together open their worktrees one at a time', async ($, on) => {
+  let opening = 0
+  let peak = 0
+  let agent = 0
+  on('session.root', () => ({ value: '/progetto' }))
+  on('agent.list', () => ({ value: [] }))
+  on('agent.spawn', ($, e) => ({ model: e.model ?? '', agentId: `a${(agent += 1)}` }))
+  on('process.run', async ($, e) => {
+    const script = e.argv[0] === 'sh' ? String(e.argv[2]) : ''
+    if (e.argv[0] === 'sleep') await new Promise(done => setTimeout(done, 2))
+    if (script.includes('stash create')) {
+      opening += 1
+      peak = Math.max(peak, opening)
+      await new Promise(done => setTimeout(done, 20))
+      opening -= 1
+    }
+    const stdout = script.includes('git-common-dir') ? '/progetto/.git\n' : e.argv[0] === 'git' ? '/progetto\n' : ''
+
+    return { value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  const units = ['a', 'b', 'c'].map(id => ({ id, paths: [`src/${id}`], lines: 100, isolated: true }))
+  await $.tool.call({ tool: TOOL, action: 'plan', units })
+  const launched = await Promise.all(units.map(unit => $.agent.spawn(junior(`UNIT: ${unit.id}`))))
+  expect(launched.length).toBe(3)
+  expect(peak).toBe(1)
+})
+
+test('a resumed junior keeps its reads and gets the contract back only after a compaction', async ($, on) => {
+  world(on)
+  on('tool.call', { tool: 'Grep' }, () => ({ result: 'nothing' }))
+  on('tool.call', { tool: 'Read' }, () => ({ result: 'content' }))
+  let prompt = 50_000
+  on('turn.step', async function* ($, e) {
+    const usage = { input_tokens: prompt, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 0 }
+
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: 'tool_use' as const, usage: usage as never }
+  })
+  await $.tool.call({ tool: TOOL, action: 'plan', units: UNITS })
+  await $.agent.spawn(junior('UNIT: lexer\nTokens keep their column.'))
+  const step = async (turnId: string, index: number, messageCount: number) => {
+    for await (const _ of $.turn.step({ turnId, index, model: 'haiku', messageCount, agentId: 'agente-1' })) void _
+  }
+  const grep = () => $.tool.call({ tool: 'Grep', agentId: 'agente-1', pattern: 'x' })
+  const whole = () => $.tool.call({ tool: 'Read', agentId: 'agente-1', file_path: 'src/lexer/Lexer.php' })
+  await step('t1', 0, 40)
+  await whole()
+
+  // The lead's correction starts a new run: it counts fewer messages, with the whole context still there.
+  await $.agent.spawn({ ...junior('The empty branch returns null.'), resume: { agentId: 'agente-1' } })
+  prompt = 51_000
+  await step('t2', 0, 6)
+  expect((await grep()).context).toBeUndefined()
+  expect((await whole()).deny).toContain('already in your context')
+
+  // Inside the resumed run a drop is a compaction again.
+  await step('t2', 1, 8)
+  prompt = 20_000
+  await step('t2', 2, 3)
+  const carried = (await grep()).context?.[0] ?? ''
+  expect(carried).toContain('Tokens keep their column.')
+  expect(carried).toContain('The empty branch returns null.')
+  expect((await whole()).deny).toBeUndefined()
+})
